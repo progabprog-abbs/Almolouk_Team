@@ -23,12 +23,34 @@ except Exception:
 
 def ChatView(db, user, page):
     role = (page.session.get("role") or "member").strip()
-    is_admin = (role == "admin")
+    phone = (page.session.get("phone") or "").strip()
+    is_dev = db.is_developer(user, phone) if hasattr(db, "is_developer") else (role == "admin")
+    is_admin = (role == "admin") or is_dev
+
     audio_dir = os.path.join(db.storage_dir, "local_audio")
     files_dir = os.path.join(db.storage_dir, "local_files")
     os.makedirs(audio_dir, exist_ok=True)
     os.makedirs(files_dir, exist_ok=True)
     db.set_setting("last_logged_user", str(user))
+
+    sound_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "notify.wav")
+    if not os.path.exists(sound_path):
+        sound_path = "notify.wav"
+
+    def play_ring_sound():
+        try:
+            if fta and os.path.exists(sound_path) and hasattr(page, "services"):
+                for s in list(page.services):
+                    if isinstance(s, fta.Audio):
+                        try:
+                            page.services.remove(s)
+                        except Exception:
+                            pass
+                p_snd = fta.Audio(src=sound_path, autoplay=True, volume=1.0)
+                page.services.append(p_snd)
+                page.update()
+        except Exception:
+            pass
 
     def close_dialog_safe(dlg):
         try:
@@ -48,7 +70,7 @@ def ChatView(db, user, page):
 
     def notify(msg, color=ft.Colors.GREEN_700):
         try:
-            sb = ft.SnackBar(content=ft.Text(msg, color=ft.Colors.WHITE, weight="bold"), bgcolor=color, duration=3200)
+            sb = ft.SnackBar(content=ft.Text(msg, color=ft.Colors.WHITE, weight="bold"), bgcolor=color, duration=2800)
             open_dialog_safe(sb)
         except Exception:
             pass
@@ -63,11 +85,17 @@ def ChatView(db, user, page):
         content_padding=ft.Padding.symmetric(horizontal=16, vertical=10),
     )
 
-    state = {"recording": False, "record_path": None, "active_audio": None, "alive": True, "ringing_call_id": None}
+    state = {
+        "recording": False,
+        "record_path": None,
+        "active_audio": None,
+        "alive": True,
+        "last_call_ts": 0.0,
+        "last_msg_count": -1,
+    }
 
     # ==========================================================
-    # 1. فتح الاتصال الصوتي والمرئي عبر خادم WebRTC مفتوح في متصفح النظام
-    #    (يتجاوز حظر vdo.ninja وحظر كاميرا WebView في أندرويد 100%)
+    # 1. فتح الاتصال الصوتي والمرئي الفوري + قناة الرنين المباشر
     # ==========================================================
     url_launcher = None
     if hasattr(ft, "UrlLauncher"):
@@ -79,7 +107,7 @@ def ChatView(db, user, page):
             url_launcher = None
 
     def open_direct_call_browser(call_url):
-        notify("جاري فتح غرفة الاتصال المباشر بالصوت والصورة... 📞", ft.Colors.GREEN_700)
+        notify("جاري فتح غرفة الاتصال المباشر... 📞", ft.Colors.GREEN_700)
         if url_launcher is not None and hasattr(url_launcher, "launch_url"):
             try:
                 res = url_launcher.launch_url(call_url)
@@ -114,7 +142,6 @@ def ChatView(db, user, page):
     def _build_open_call_url(room_slug, is_video=True):
         safe_name = urllib.parse.quote(str(user))
         vid_muted = "false" if is_video else "true"
-        # خادم FFMUC الألماني المفتوح لـ WebRTC: مجاني بالكامل، لا يطلب تثبيت تطبيق خارجي، وغير محجوب
         return (
             f"https://meet.ffmuc.net/{room_slug}"
             f"#config.prejoinConfig.enabled=false"
@@ -144,12 +171,16 @@ def ChatView(db, user, page):
 
     def _start_group_call(is_video):
         mode_code = "video" if is_video else "audio"
-        room_slug = f"AlmoloukFootball2003Grp{datetime.now().strftime('%Y%m%d%H%M')}"
+        room_slug = f"Almolouk2003Grp{datetime.now().strftime('%Y%m%d%H%M%S')}"
         c_url = _build_open_call_url(room_slug, is_video=is_video)
         payload = f"[GRP_CALL|{mode_code}|{c_url}]"
         db.add_chat_message(sender=user, msg_type="text", content=payload)
         render_local_messages()
-        threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
+        def _push_both():
+            if hasattr(db, "push_live_call_signal"):
+                db.push_live_call_signal(caller=user, target="ALL", mode=mode_code, call_url=c_url, is_group=True)
+            db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
+        threading.Thread(target=_push_both, daemon=True).start()
         open_direct_call_browser(c_url)
 
     def _start_private_call(target_raw, is_video):
@@ -158,12 +189,16 @@ def ChatView(db, user, page):
             notify("يرجى اختيار العضو أو المدير أولاً ⚠️", ft.Colors.AMBER_800)
             return
         mode_code = "video" if is_video else "audio"
-        room_slug = f"AlmoloukFootball2003Prv{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        room_slug = f"Almolouk2003Prv{datetime.now().strftime('%Y%m%d%H%M%S')}"
         c_url = _build_open_call_url(room_slug, is_video=is_video)
         payload = f"[PRIV_CALL|{target_name}|{mode_code}|{c_url}]"
         db.add_chat_message(sender=user, msg_type="text", content=payload)
         render_local_messages()
-        threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
+        def _push_both():
+            if hasattr(db, "push_live_call_signal"):
+                db.push_live_call_signal(caller=user, target=target_name, mode=mode_code, call_url=c_url, is_group=False)
+            db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
+        threading.Thread(target=_push_both, daemon=True).start()
         open_direct_call_browser(c_url)
 
     def open_call_center_dialog(e):
@@ -218,18 +253,19 @@ def ChatView(db, user, page):
         open_dialog_safe(call_dlg)
 
     def show_incoming_call_popup(caller_name, is_video, c_url, is_group=False):
-        title_txt = f"مكالمة {'فيديو' if is_video else 'صوتية'} {'جماعية' if is_group else 'واردة'}"
+        play_ring_sound()
+        title_txt = f"مكالمة {'فيديو' if is_video else 'صوتية'} {'جماعية' if is_group else 'واردة الآن'}"
         inc_dlg = ft.AlertDialog(
             modal=True,
             bgcolor="#111B21",
             content=ft.Container(
-                width=280,
-                padding=12,
+                width=285,
+                padding=14,
                 content=ft.Column(
                     [
-                        ft.Icon(ft.Icons.RING_VOLUME, color=ft.Colors.GREEN_400, size=48),
-                        ft.Text(caller_name, size=18, weight="bold", color=ft.Colors.WHITE),
-                        ft.Text(title_txt, size=13, color=ft.Colors.GREEN_300),
+                        ft.Icon(ft.Icons.RING_VOLUME, color=ft.Colors.GREEN_400, size=52),
+                        ft.Text(caller_name, size=19, weight="bold", color=ft.Colors.WHITE),
+                        ft.Text(title_txt, size=14, color=ft.Colors.GREEN_300, weight="bold"),
                         ft.Row(
                             [
                                 ft.Button(content=ft.Text("رفض 🔴", weight="bold"), bgcolor=ft.Colors.RED_700, color=ft.Colors.WHITE, expand=True, on_click=lambda e: close_dialog_safe(inc_dlg)),
@@ -247,7 +283,7 @@ def ChatView(db, user, page):
         open_dialog_safe(inc_dlg)
 
     # ==========================================================
-    # 2. إدارة وتنظيف الوسائط (حذف المدير + الحذف التلقائي بالمدة)
+    # 2. إدارة وتنظيف الوسائط وتسريع السحابة
     # ==========================================================
     def open_cleanup_settings_dialog(e):
         if not is_admin:
@@ -271,12 +307,16 @@ def ChatView(db, user, page):
             db.set_setting("chat_media_ttl_hours", val)
             close_dialog_safe(clean_dlg)
             hrs = int(val)
-            if hrs > 0:
+            if hrs > 0 and hasattr(db, "cleanup_expired_chat_media"):
                 removed = db.cleanup_expired_chat_media(hrs)
                 render_local_messages()
                 notify(f"تم حفظ الإعداد وتنظيف ({removed}) ملف منتهي الصلاحية 🧹", ft.Colors.GREEN_700)
-            else:
-                notify("تم تفعيل الاحتفاظ الدائم بالوسائط ✔️", ft.Colors.BLUE_700)
+
+        def wipe_heavy_cloud(ev):
+            close_dialog_safe(clean_dlg)
+            if hasattr(db, "clear_heavy_cloud_chat") and db.clear_heavy_cloud_chat():
+                render_local_messages()
+                notify("تم تصفير ذاكرة الدردشة السحابية لتسريع الإشعارات والمكالمات ⚡", ft.Colors.GREEN_700)
 
         clean_dlg = ft.AlertDialog(
             modal=True,
@@ -286,8 +326,14 @@ def ChatView(db, user, page):
                 width=285,
                 content=ft.Column(
                     [
-                        ft.Text("حدد المدة الزمنية لحذف الصور والملفات الصوتية القديمة تلقائياً لإبقاء التطبيق خفيفاً:", size=12, color=ft.Colors.GREY_300),
+                        ft.Text("حدد المدة الزمنية لحذف الوسائط القديمة تلقائياً أو صفّر السحابة لتسريع الاتصال:", size=12, color=ft.Colors.GREY_300),
                         ttl_dd,
+                        ft.Button(
+                            content=ft.Text("⚡ تفريغ ذاكرة السحابة الثقيلة الآن", size=12, weight="bold"),
+                            bgcolor=ft.Colors.RED_800,
+                            color=ft.Colors.WHITE,
+                            on_click=wipe_heavy_cloud,
+                        ),
                     ],
                     tight=True,
                     spacing=10,
@@ -295,7 +341,7 @@ def ChatView(db, user, page):
             ),
             actions=[
                 ft.TextButton(content=ft.Text("إلغاء"), on_click=lambda ev: close_dialog_safe(clean_dlg)),
-                ft.Button(content=ft.Text("حفظ وتنظيف الآن 🧹", weight="bold"), bgcolor="#00A884", color=ft.Colors.WHITE, on_click=save_and_clean),
+                ft.Button(content=ft.Text("حفظ وتنظيف 🧹", weight="bold"), bgcolor="#00A884", color=ft.Colors.WHITE, on_click=save_and_clean),
             ],
         )
         open_dialog_safe(clean_dlg)
@@ -303,12 +349,13 @@ def ChatView(db, user, page):
     def delete_single_message(msg_id, cloud_id):
         if not is_admin:
             return
-        db.delete_chat_message(msg_id, cloud_id)
+        if hasattr(db, "delete_chat_message"):
+            db.delete_chat_message(msg_id, cloud_id)
         render_local_messages()
         notify("تم حذف العنصر من الدردشة والسحابة 🗑️", ft.Colors.RED_800)
 
     # ==========================================================
-    # 3. مشاركة الصور والملفات
+    # 3. مشاركة الصور والملفات (بضغط خفيف لسرعة الإرسال الفورية)
     # ==========================================================
     def _compress_image_bytes(raw_bytes):
         if not raw_bytes:
@@ -318,12 +365,12 @@ def ChatView(db, user, page):
             im = Image.open(io.BytesIO(raw_bytes))
             if im.mode in ("RGBA", "P", "LA"):
                 im = im.convert("RGB")
-            im.thumbnail((540, 540))
+            im.thumbnail((420, 420))
             buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=62)
+            im.save(buf, format="JPEG", quality=55)
             raw_bytes = buf.getvalue()
         except Exception:
-            if len(raw_bytes) > 850 * 1024:
+            if len(raw_bytes) > 450 * 1024:
                 return None
         return base64.b64encode(raw_bytes).decode("ascii")
 
@@ -350,35 +397,25 @@ def ChatView(db, user, page):
         is_image_ext = ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp") and not is_doc
 
         if is_image_ext:
-            notify("جاري إرسال الصورة المشفرة... 📷", ft.Colors.TEAL_700)
-
-            def _send_img(data_b=raw_data):
-                b64_str = _compress_image_bytes(data_b)
-                if not b64_str:
-                    notify("حجم الصورة كبير جداً! اختر صورة أصغر ⚠️", ft.Colors.RED_700)
-                    return
-                payload = f"[IMG_B64]{b64_str}"
-                db.add_chat_message(sender=user, msg_type="text", content=payload)
-                render_local_messages()
-                db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
-                notify("تم إرسال الصورة بنجاح ✅", ft.Colors.GREEN_700)
-
-            threading.Thread(target=_send_img, daemon=True).start()
-        else:
-            if len(raw_data) > 900 * 1024:
-                notify("الحد الأقصى لحجم الملف المرفق هو 900 كيلوبايت ⚠️", ft.Colors.RED_700)
+            b64_str = _compress_image_bytes(raw_data)
+            if not b64_str:
+                notify("حجم الصورة كبير جداً! اختر صورة أصغر ⚠️", ft.Colors.RED_700)
                 return
-            notify(f"جاري إرسال الملف ({f_name})... 📎", ft.Colors.BLUE_700)
-
-            def _send_doc(data_b=raw_data, fn=f_name):
-                b64_doc = base64.b64encode(data_b).decode("ascii")
-                payload = f"[FILE_B64|{fn}|{b64_doc}]"
-                db.add_chat_message(sender=user, msg_type="text", content=payload)
-                render_local_messages()
-                db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
-                notify("تم إرسال الملف إلى غرفة الفريق بنجاح ✅", ft.Colors.GREEN_700)
-
-            threading.Thread(target=_send_doc, daemon=True).start()
+            payload = f"[IMG_B64]{b64_str}"
+            db.add_chat_message(sender=user, msg_type="text", content=payload)
+            render_local_messages()
+            notify("تم إرسال الصورة بنجاح ✅", ft.Colors.GREEN_700)
+            threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
+        else:
+            if len(raw_data) > 500 * 1024:
+                notify("الحد الأقصى لحجم الملف المرفق هو 500 كيلوبايت ⚠️", ft.Colors.RED_700)
+                return
+            b64_doc = base64.b64encode(raw_data).decode("ascii")
+            payload = f"[FILE_B64|{f_name}|{b64_doc}]"
+            db.add_chat_message(sender=user, msg_type="text", content=payload)
+            render_local_messages()
+            notify(f"تم إرسال الملف ({f_name}) بنجاح ✅", ft.Colors.GREEN_700)
+            threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
 
     media_picker = None
     picker_mode = {"is_doc": False}
@@ -457,7 +494,7 @@ def ChatView(db, user, page):
             else:
                 open_direct_call_browser(f"file://{out_path}")
         except Exception as ex:
-            notify(f"تم حفظ الملف محلياً (تعذر الفتح التلقائي: {ex})", ft.Colors.AMBER_800)
+            notify(f"تم حفظ الملف محلياً: {ex}", ft.Colors.AMBER_800)
 
     # ==========================================================
     # 4. المسجل الصوتي ومشغل الرسائل الصوتية
@@ -503,152 +540,152 @@ def ChatView(db, user, page):
             notify(f"تعذر تشغيل الصوت: {ex}", ft.Colors.RED_700)
 
     # ==========================================================
-    # 5. بناء فقاعات المحادثة مع زر الحذف للمدير
+    # 5. بناء فقاعات المحادثة وعرضها الفوري
     # ==========================================================
     def build_message_bubble(msg):
-        msg_id = msg.get("id") or 0
-        cloud_id = msg.get("cloud_id") or ""
-        sender = (msg.get("sender") or "عضو").strip()
-        msg_type = msg.get("msg_type") or msg.get("type") or "text"
-        content = msg.get("content") or msg.get("message") or ""
-        audio_path = msg.get("audio_path") or msg.get("audio_data") or ""
-        timestamp = msg.get("timestamp") or ""
+        try:
+            msg_id = msg.get("id") or 0
+            cloud_id = msg.get("cloud_id") or ""
+            sender = (msg.get("sender") or "عضو").strip()
+            msg_type = msg.get("msg_type") or msg.get("type") or "text"
+            content = msg.get("content") or msg.get("message") or ""
+            audio_path = msg.get("audio_path") or msg.get("audio_data") or ""
+            timestamp = msg.get("timestamp") or ""
 
-        is_me = (sender == user)
-        bubble_color = "#005C4B" if is_me else "#202C33"
-        align = ft.MainAxisAlignment.END if is_me else ft.MainAxisAlignment.START
+            is_me = (sender == user)
+            bubble_color = "#005C4B" if is_me else "#202C33"
+            align = ft.MainAxisAlignment.END if is_me else ft.MainAxisAlignment.START
 
-        if content.startswith("[PRIV_CALL|"):
-            parts = content.split("|", 3)
-            if len(parts) == 4:
-                _, target_name, c_mode, c_url = parts
-                target_name = target_name.strip()
-                c_url = c_url.rstrip("]")
-                if user not in (sender, target_name) and not is_admin:
-                    return None
+            if content.startswith("[PRIV_CALL|"):
+                parts = content.split("|", 3)
+                if len(parts) == 4:
+                    _, target_name, c_mode, c_url = parts
+                    target_name = target_name.strip()
+                    c_url = c_url.rstrip("]")
+                    if user not in (sender, target_name) and not is_admin:
+                        return None
+                    is_vid = (c_mode == "video")
+                    mode_label = "مكالمة فيديو خاصة 📹" if is_vid else "مكالمة صوتية خاصة 🎙️"
+                    sub_label = f"مع: {target_name}" if is_me else f"مكالمة خاصة من {sender} إلى {target_name}"
+                    body_control = ft.Column(
+                        [
+                            ft.Text(mode_label, size=13, weight="bold", color=ft.Colors.WHITE),
+                            ft.Text(sub_label, size=11, color="#D1D7DB"),
+                            ft.Button(content=ft.Text("انضمام للمكالمة 🟢", size=12, weight="bold"), on_click=lambda e, u=c_url: open_direct_call_browser(u), bgcolor="#00A884", color=ft.Colors.WHITE),
+                        ],
+                        spacing=5,
+                        tight=True,
+                    )
+                else:
+                    body_control = ft.Text(content, size=14, color="#E9EDEF")
+            elif content.startswith("[GRP_CALL|"):
+                parts = content.split("|", 2)
+                c_mode = parts[1] if len(parts) >= 2 else "video"
+                c_url = (parts[2] if len(parts) == 3 else "").rstrip("]")
                 is_vid = (c_mode == "video")
-                mode_label = "مكالمة فيديو خاصة 📹" if is_vid else "مكالمة صوتية خاصة 🎙️"
-                sub_label = f"مع: {target_name}" if is_me else f"مكالمة خاصة من {sender} إلى {target_name}"
+                mode_label = "مكالمة فيديو جماعية 📹" if is_vid else "مكالمة صوتية جماعية 🎙️"
                 body_control = ft.Column(
                     [
                         ft.Text(mode_label, size=13, weight="bold", color=ft.Colors.WHITE),
-                        ft.Text(sub_label, size=11, color="#D1D7DB"),
-                        ft.Button(content=ft.Text("انضمام للمكالمة 🟢", size=12, weight="bold"), on_click=lambda e, u=c_url: open_direct_call_browser(u), bgcolor="#00A884", color=ft.Colors.WHITE),
+                        ft.Button(content=ft.Text("دخول المكالمة الجماعية 🟢", size=12, weight="bold"), on_click=lambda e, u=c_url: open_direct_call_browser(u), bgcolor="#00A884", color=ft.Colors.WHITE),
                     ],
                     spacing=5,
                     tight=True,
                 )
-        elif content.startswith("[GRP_CALL|"):
-            parts = content.split("|", 2)
-            c_mode = parts[1] if len(parts) >= 2 else "video"
-            c_url = (parts[2] if len(parts) == 3 else "").rstrip("]")
-            is_vid = (c_mode == "video")
-            mode_label = "مكالمة فيديو جماعية 📹" if is_vid else "مكالمة صوتية جماعية 🎙️"
-            body_control = ft.Column(
-                [
-                    ft.Text(mode_label, size=13, weight="bold", color=ft.Colors.WHITE),
-                    ft.Button(content=ft.Text("دخول المكالمة الجماعية 🟢", size=12, weight="bold"), on_click=lambda e, u=c_url: open_direct_call_browser(u), bgcolor="#00A884", color=ft.Colors.WHITE),
-                ],
-                spacing=5,
-                tight=True,
-            )
-        elif content.startswith("[CALL_URL]"):
-            c_url = content.replace("[CALL_URL]", "", 1).strip()
-            body_control = ft.Column(
-                [
-                    ft.Text("مخابرة مباشرة 📞", size=13, weight="bold", color=ft.Colors.WHITE),
-                    ft.Button(content=ft.Text("انضمام الآن 🟢", size=12, weight="bold"), on_click=lambda e, u=c_url: open_direct_call_browser(u), bgcolor="#00A884", color=ft.Colors.WHITE),
-                ],
-                spacing=5,
-                tight=True,
-            )
-        elif content.startswith("[IMG_B64]"):
-            b64_img = content.replace("[IMG_B64]", "", 1).strip()
-            body_control = ft.GestureDetector(
-                on_tap=lambda e, img_d=b64_img: open_full_image(img_d),
+            elif content.startswith("[IMG_B64]"):
+                b64_img = content.replace("[IMG_B64]", "", 1).strip()
+                body_control = ft.GestureDetector(
+                    on_tap=lambda e, img_d=b64_img: open_full_image(img_d),
+                    content=ft.Column(
+                        [
+                            ft.Image(src=b64_img, width=210, height=185, fit=ft.BoxFit.COVER, border_radius=10),
+                            ft.Text("اضغط لعرض الصورة كاملة 🔍", size=10, color="#E9EDEF"),
+                        ],
+                        spacing=3,
+                        tight=True,
+                    ),
+                )
+            elif content.startswith("[FILE_B64|"):
+                parts = content.split("|", 2)
+                fn = parts[1] if len(parts) >= 2 else "مستند مرفق"
+                b64_f = (parts[2] if len(parts) == 3 else "").rstrip("]")
+                body_control = ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Icon(ft.Icons.INSERT_DRIVE_FILE, color=ft.Colors.AMBER_300, size=26),
+                                ft.Text(fn[:24], size=12, weight="bold", color=ft.Colors.WHITE, expand=True),
+                            ],
+                            spacing=6,
+                        ),
+                        ft.Button(content=ft.Text("تحميل وفتح الملف 📥", size=11, weight="bold"), bgcolor="#025144" if is_me else "#2A3942", color=ft.Colors.WHITE, on_click=lambda e, n=fn, d=b64_f: save_and_open_attachment(n, d)),
+                    ],
+                    spacing=5,
+                    tight=True,
+                )
+            elif msg_type == "audio":
+                body_control = ft.Row(
+                    [
+                        ft.IconButton(icon=ft.Icons.PLAY_CIRCLE_FILL, icon_color="#00A884" if not is_me else ft.Colors.AMBER, icon_size=34, tooltip="تشغيل الرسالة الصوتية", on_click=lambda e, p=audio_path: play_voice_note(p)),
+                        ft.Text("رسالة صوتية 🎙️", size=13, weight="w500", color=ft.Colors.WHITE),
+                    ],
+                    tight=True,
+                )
+            else:
+                body_control = ft.Text(content, size=14.5, selectable=True, color="#E9EDEF")
+
+            top_meta = [
+                ft.Text("أنت" if is_me else sender, size=11, weight="bold", color="#53BDEB" if not is_me else ft.Colors.AMBER_200),
+            ]
+            if is_admin:
+                top_meta.append(
+                    ft.IconButton(
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        icon_color=ft.Colors.RED_300,
+                        icon_size=16,
+                        tooltip="حذف نهائي",
+                        on_click=lambda e, mid=msg_id, cid=cloud_id: delete_single_message(mid, cid),
+                    )
+                )
+
+            bubble = ft.Container(
+                bgcolor=bubble_color,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                border_radius=14,
+                width=250,
                 content=ft.Column(
                     [
-                        ft.Image(src=b64_img, width=210, height=185, fit=ft.BoxFit.COVER, border_radius=10),
-                        ft.Text("اضغط لعرض الصورة كاملة 🔍", size=10, color="#E9EDEF"),
+                        ft.Row(top_meta, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        body_control,
+                        ft.Row([ft.Text(timestamp, size=9.5, color="#8696A0"), ft.Icon(ft.Icons.DONE_ALL, size=13, color="#53BDEB") if is_me else ft.Container()], alignment=ft.MainAxisAlignment.END, spacing=3),
                     ],
                     spacing=3,
                     tight=True,
                 ),
             )
-        elif content.startswith("[FILE_B64|"):
-            parts = content.split("|", 2)
-            fn = parts[1] if len(parts) >= 2 else "مستند مرفق"
-            b64_f = (parts[2] if len(parts) == 3 else "").rstrip("]")
-            body_control = ft.Column(
-                [
-                    ft.Row(
-                        [
-                            ft.Icon(ft.Icons.INSERT_DRIVE_FILE, color=ft.Colors.AMBER_300, size=26),
-                            ft.Text(fn[:24], size=12, weight="bold", color=ft.Colors.WHITE, expand=True),
-                        ],
-                        spacing=6,
-                    ),
-                    ft.Button(content=ft.Text("تحميل وفتح الملف 📥", size=11, weight="bold"), bgcolor="#025144" if is_me else "#2A3942", color=ft.Colors.WHITE, on_click=lambda e, n=fn, d=b64_f: save_and_open_attachment(n, d)),
-                ],
-                spacing=5,
-                tight=True,
-            )
-        elif msg_type == "audio":
-            body_control = ft.Row(
-                [
-                    ft.IconButton(icon=ft.Icons.PLAY_CIRCLE_FILL, icon_color="#00A884" if not is_me else ft.Colors.AMBER, icon_size=34, tooltip="تشغيل الرسالة الصوتية", on_click=lambda e, p=audio_path: play_voice_note(p)),
-                    ft.Text("رسالة صوتية 🎙️", size=13, weight="w500", color=ft.Colors.WHITE),
-                ],
-                tight=True,
-            )
-        else:
-            body_control = ft.Text(content, size=14.5, selectable=True, color="#E9EDEF")
-
-        top_meta = [
-            ft.Text("أنت" if is_me else sender, size=11, weight="bold", color="#53BDEB" if not is_me else ft.Colors.AMBER_200),
-        ]
-        if is_admin:
-            top_meta.append(
-                ft.IconButton(
-                    icon=ft.Icons.DELETE_OUTLINE,
-                    icon_color=ft.Colors.RED_300,
-                    icon_size=16,
-                    tooltip="حذف نهائي (صلاحية المدير)",
-                    on_click=lambda e, mid=msg_id, cid=cloud_id: delete_single_message(mid, cid),
-                )
-            )
-
-        bubble = ft.Container(
-            bgcolor=bubble_color,
-            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
-            border_radius=14,
-            width=250,
-            content=ft.Column(
-                [
-                    ft.Row(top_meta, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                    body_control,
-                    ft.Row([ft.Text(timestamp, size=9.5, color="#8696A0"), ft.Icon(ft.Icons.DONE_ALL, size=13, color="#53BDEB") if is_me else ft.Container()], alignment=ft.MainAxisAlignment.END, spacing=3),
-                ],
-                spacing=3,
-                tight=True,
-            ),
-        )
-        return ft.Row([bubble], alignment=align)
+            return ft.Row([bubble], alignment=align)
+        except Exception:
+            return None
 
     def render_local_messages(is_init=False):
-        chat_list.controls.clear()
-        messages = db.get_chat_messages()
-        visible_bubbles = [b for m in messages if (b := build_message_bubble(m)) is not None]
-        if not visible_bubbles:
-            chat_list.controls.append(ft.Container(content=ft.Text("🔒 الرسائل والمكالمات مشفرة بالكامل بين أعضاء فريق الملوك", size=12, color="#8696A0", text_align=ft.TextAlign.CENTER), alignment=ft.Alignment.CENTER, padding=25))
-        else:
-            chat_list.controls.extend(visible_bubbles)
-        if not is_init:
-            try:
-                chat_list.update()
-            except Exception:
-                pass
-            page.update()
+        try:
+            messages = db.get_chat_messages()
+            visible_bubbles = [b for m in messages if (b := build_message_bubble(m)) is not None]
+            chat_list.controls.clear()
+            if not visible_bubbles:
+                chat_list.controls.append(
+                    ft.Container(
+                        content=ft.Text("🔒 الرسائل والمكالمات مشفرة بالكامل بين أعضاء فريق الملوك", size=12, color="#8696A0", text_align=ft.TextAlign.CENTER),
+                        alignment=ft.Alignment.CENTER,
+                        padding=25,
+                    )
+                )
+            else:
+                chat_list.controls.extend(visible_bubbles)
+            if not is_init:
+                page.update()
+        except Exception:
+            pass
 
     def send_text_msg(e=None):
         text = (msg_input.value or "").strip()
@@ -714,67 +751,62 @@ def ChatView(db, user, page):
             else:
                 notify("لم يتم العثور على الملف الصوتي المسجل ⚠️", ft.Colors.ORANGE_800)
 
+    def _check_incoming_live_call():
+        if not hasattr(db, "pull_live_call_signal"):
+            return
+        sig = db.pull_live_call_signal()
+        if not sig:
+            return
+        ts = float(sig.get("ts") or 0)
+        caller = str(sig.get("caller") or "").strip()
+        target = str(sig.get("target") or "").strip()
+        c_url = str(sig.get("url") or "").strip()
+        is_vid = (sig.get("mode") == "video")
+        is_grp = bool(sig.get("is_group", False))
+
+        # تجاهل الإشارات الأقدم من 45 ثانية أو الصادرة من نفس المستخدم
+        if (time.time() - ts) > 45 or caller == user or ts <= state["last_call_ts"]:
+            return
+        if not is_grp and target != user:
+            return
+        state["last_call_ts"] = ts
+        show_incoming_call_popup(caller, is_vid, c_url, is_group=is_grp)
+
     def sync_chat_messages(e=None):
         if e is not None:
             notify("جاري تحديث المحادثة... 🔄", ft.Colors.TEAL_700)
 
         def worker():
-            ttl_val = int(db.get_setting("chat_media_ttl_hours") or "168")
-            if ttl_val > 0:
-                db.cleanup_expired_chat_media(ttl_val)
+            _check_incoming_live_call()
             added = db.pull_chat_from_cloud()
-            if added > 0 or e is not None:
+            if added > 0:
+                play_ring_sound()
                 render_local_messages()
-                if added > 0:
-                    msgs = db.get_chat_messages()
-                    if msgs:
-                        last = msgs[-1]
-                        c_id = f"{last.get('id', '')}:{last.get('timestamp', '')}"
-                        sender = (last.get("sender") or "").strip()
-                        raw = last.get("content") or ""
-                        if sender != user and c_id != state["ringing_call_id"]:
-                            if raw.startswith("[PRIV_CALL|"):
-                                parts = raw.split("|", 3)
-                                if len(parts) == 4 and parts[1].strip() == user:
-                                    state["ringing_call_id"] = c_id
-                                    show_incoming_call_popup(sender, parts[2] == "video", parts[3].rstrip("]"), is_group=False)
-                            elif raw.startswith("[GRP_CALL|"):
-                                parts = raw.split("|", 2)
-                                if len(parts) == 3:
-                                    state["ringing_call_id"] = c_id
-                                    show_incoming_call_popup(sender, parts[1] == "video", parts[2].rstrip("]"), is_group=True)
+            elif e is not None:
+                render_local_messages()
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def auto_poll_chat():
+    # حلقة فحص سريعة عبر page.run_task تعمل بأمان تام مع واجهة Flet
+    async def fast_poll_loop():
+        import asyncio
         while state["alive"]:
-            time.sleep(1.2)
+            await asyncio.sleep(1.5)
             try:
                 if page.route != "/dashboard":
                     break
-                if db.pull_chat_from_cloud() > 0:
+                _check_incoming_live_call()
+                added = await asyncio.to_thread(db.pull_chat_from_cloud)
+                if added > 0:
+                    play_ring_sound()
                     render_local_messages()
-                    msgs = db.get_chat_messages()
-                    if msgs:
-                        last = msgs[-1]
-                        c_id = f"{last.get('id', '')}:{last.get('timestamp', '')}"
-                        sender = (last.get("sender") or "").strip()
-                        raw = last.get("content") or ""
-                        if sender != user and c_id != state["ringing_call_id"]:
-                            if raw.startswith("[PRIV_CALL|"):
-                                parts = raw.split("|", 3)
-                                if len(parts) == 4 and parts[1].strip() == user:
-                                    state["ringing_call_id"] = c_id
-                                    show_incoming_call_popup(sender, parts[2] == "video", parts[3].rstrip("]"), is_group=False)
-                            elif raw.startswith("[GRP_CALL|"):
-                                parts = raw.split("|", 2)
-                                if len(parts) == 3:
-                                    state["ringing_call_id"] = c_id
-                                    show_incoming_call_popup(sender, parts[1] == "video", parts[2].rstrip("]"), is_group=True)
             except Exception:
                 pass
 
-    threading.Thread(target=auto_poll_chat, daemon=True).start()
+    try:
+        page.run_task(fast_poll_loop)
+    except Exception:
+        pass
 
     attach_btn = ft.IconButton(icon=ft.Icons.ATTACH_FILE, icon_color="#8696A0", tooltip="إرسال ملف (PDF / مستند)", on_click=pick_file_action)
     cam_btn = ft.IconButton(icon=ft.Icons.CAMERA_ALT, icon_color="#8696A0", tooltip="إرسال صورة", on_click=pick_image_action)
@@ -787,7 +819,7 @@ def ChatView(db, user, page):
     ]
     if is_admin:
         header_actions.append(
-            ft.IconButton(icon=ft.Icons.AUTO_DELETE, icon_color=ft.Colors.AMBER_300, icon_size=20, tooltip="تنظيف الوسائط المنتهية 🧹", on_click=open_cleanup_settings_dialog)
+            ft.IconButton(icon=ft.Icons.AUTO_DELETE, icon_color=ft.Colors.AMBER_300, icon_size=20, tooltip="تنظيف الوسائط والسحابة 🧹", on_click=open_cleanup_settings_dialog)
         )
     header_actions.append(
         ft.IconButton(icon=ft.Icons.SYNC, icon_color="#8696A0", icon_size=20, tooltip="مزامنة", on_click=sync_chat_messages)

@@ -457,25 +457,73 @@ class DatabaseManager:
         self.conn.commit()
         return True
 
-    def get_chat_messages(self, limit: int = 150):
+    def get_chat_messages(self, limit: int = 120):
         cur = self.conn.cursor()
-        cur.execute("SELECT id, sender, message, audio_data, msg_type, created_at FROM chat_messages ORDER BY id ASC LIMIT ?", (limit,))
-        rows = cur.fetchall()
-        out = []
+        cur.execute(
+            "SELECT id, cloud_id, sender, message, audio_data, msg_type, created_at FROM chat_messages ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        rows = list(reversed(cur.fetchall()))
+        result = []
         for r in rows:
-            dec_text = self.decrypt_text(r[2])
-            out.append({
+            dec_text = self.decrypt_text(r[3] or "")
+            result.append({
                 "id": r[0],
-                "sender": r[1],
+                "cloud_id": r[1] or "",
+                "sender": r[2] or "عضو",
                 "content": dec_text,
                 "message": dec_text,
-                "audio_path": r[3],
-                "audio_data": r[3],
-                "type": r[4] or "text",
-                "msg_type": r[4] or "text",
-                "timestamp": r[5] or "",
+                "audio_path": r[4] or "",
+                "audio_data": r[4] or "",
+                "msg_type": r[5] or "text",
+                "timestamp": r[6] or "",
             })
-        return out
+        return result
+
+    def push_live_call_signal(self, caller: str, target: str, mode: str, call_url: str, is_group: bool = False):
+        try:
+            endpoint = f"{self._firebase_url()}/live_calls.json"
+            payload = {
+                "caller": str(caller).strip(),
+                "target": str(target).strip(),
+                "mode": str(mode).strip(),
+                "url": str(call_url).strip(),
+                "is_group": bool(is_group),
+                "ts": time.time(),
+            }
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            urllib.request.urlopen(req, timeout=5)
+            return True
+        except Exception:
+            return False
+
+    def pull_live_call_signal(self):
+        try:
+            endpoint = f"{self._firebase_url()}/live_calls.json"
+            with urllib.request.urlopen(endpoint, timeout=4) as resp:
+                raw = json.loads(resp.read().decode("utf-8") or "null")
+            if isinstance(raw, dict) and raw.get("url"):
+                return raw
+        except Exception:
+            pass
+        return None
+
+    def clear_heavy_cloud_chat(self):
+        try:
+            endpoint = f"{self._firebase_url()}/chat_messages.json"
+            req = urllib.request.Request(endpoint, data=b"{}", headers={"Content-Type": "application/json"}, method="PUT")
+            urllib.request.urlopen(req, timeout=6)
+            cur = self.conn.cursor()
+            cur.execute("DELETE FROM chat_messages")
+            self.conn.commit()
+            return True
+        except Exception:
+            return False
 
     def push_chat_to_cloud(self, sender, msg_type="text", content="", audio_path=""):
         try:

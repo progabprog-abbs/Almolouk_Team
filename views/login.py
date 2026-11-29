@@ -173,7 +173,7 @@ def LoginView(page: ft.Page, db):
 
     def exit_application(e):
         try:
-            page.window.close()
+            page.run_task(page.window.close)
         except Exception:
             pass
         os._exit(0)
