@@ -148,6 +148,7 @@ def DataManageView(db, page):
 
         def worker():
             ok, msg = db.sync_records_with_cloud(state["table"])
+            load_data(state["table"], search_input.value or "")
             notify(msg, ft.Colors.GREEN_700 if ok else ft.Colors.ORANGE_800)
 
         threading.Thread(target=worker, daemon=True).start()

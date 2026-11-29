@@ -264,7 +264,7 @@ def main(page: ft.Page):
                             ),
                             ft.IconButton(
                                 ft.Icons.LOGOUT,
-                                on_click=lambda e: navigate_to("/login"),
+                                on_click=lambda e: (db.set_setting("saved_session_user", ""), db.set_setting("saved_session_role", ""), db.set_setting("saved_session_phone", ""), navigate_to("/login")),
                                 tooltip="تسجيل خروج",
                             ),
                         ],
@@ -282,12 +282,23 @@ def main(page: ft.Page):
                     [
                         app_bar,
                         main_container,
-                        ft.NavigationBar(destinations=dest, on_change=on_nav, selected_index=0),
+                        nav_bar_ctrl := ft.NavigationBar(destinations=dest, on_change=on_nav, selected_index=0),
                         footer,
                     ],
                     expand=True,
                     spacing=0,
                 )
+
+                # التوجيه الفوري للتبويب المطلوب عند النقر على إشعار أو مكالمة واردة
+                pending_t = (db.get_setting("pending_nav_target") or "").strip()
+                if pending_t:
+                    db.set_setting("pending_nav_target", "")
+                    target_label = "الدردشة" if pending_t in ("chat", "call") else "الإشعارات"
+                    for i_d, d_obj in enumerate(dest):
+                        if d_obj.label == target_label:
+                            nav_bar_ctrl.selected_index = i_d
+                            on_nav(type("Ev", (), {"control": nav_bar_ctrl})())
+                            break
 
             page.controls.clear()
             page.add(root_host)
@@ -307,7 +318,16 @@ def main(page: ft.Page):
             page.update()
         page.open = _safe_open
 
-    navigate_to("/login")
+    saved_u = (db.get_setting("saved_session_user") or "").strip()
+    saved_r = (db.get_setting("saved_session_role") or "").strip()
+    saved_p = (db.get_setting("saved_session_phone") or "").strip()
+    if saved_u and saved_r in ("admin", "member"):
+        page.session.set("user", saved_u)
+        page.session.set("role", saved_r)
+        page.session.set("phone", saved_p)
+        navigate_to("/dashboard")
+    else:
+        navigate_to("/login")
 
 
 if __name__ == "__main__":

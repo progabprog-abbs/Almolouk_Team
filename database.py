@@ -242,6 +242,7 @@ class DatabaseManager:
 
     def add_record(self, table, name, phone, address="", facebook=""):
         tbl = "admins" if table == "admins" else "members"
+        self._unmark_record_deleted(tbl, name, phone)
         cur = self.conn.cursor()
         cur.execute(f"SELECT id FROM {tbl} WHERE TRIM(phone) = ? AND TRIM(phone) != ''", (phone.strip(),))
         if cur.fetchone():
@@ -271,6 +272,68 @@ class DatabaseManager:
         self.conn.commit()
         return True, "تم حذف السجل 🗑️"
 
+    # --- نظام منع عودة السجلات المحذوفة نهائياً (Tombstone Sync) ---
+    def _ensure_deleted_table(self):
+        cur = self.conn.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS deleted_records (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, name TEXT, phone TEXT)")
+        self.conn.commit()
+
+    def _mark_record_deleted(self, tbl: str, name: str, phone: str):
+        self._ensure_deleted_table()
+        cur = self.conn.cursor()
+        n_c = str(name or "").strip()
+        p_c = str(phone or "").strip()
+        cur.execute("SELECT id FROM deleted_records WHERE tbl=? AND TRIM(name)=? AND TRIM(phone)=?", (tbl, n_c, p_c))
+        if not cur.fetchone():
+            cur.execute("INSERT INTO deleted_records (tbl, name, phone) VALUES (?, ?, ?)", (tbl, n_c, p_c))
+            self.conn.commit()
+        try:
+            cur.execute("SELECT tbl, name, phone FROM deleted_records")
+            all_del = [{"tbl": r[0], "name": r[1], "phone": r[2]} for r in cur.fetchall()]
+            ep = f"{self._firebase_url()}/deleted_records.json"
+            req = urllib.request.Request(ep, data=json.dumps(all_del, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="PUT")
+            urllib.request.urlopen(req, timeout=6)
+        except Exception:
+            pass
+
+    def _unmark_record_deleted(self, tbl: str, name: str, phone: str):
+        self._ensure_deleted_table()
+        cur = self.conn.cursor()
+        cur.execute("DELETE FROM deleted_records WHERE tbl=? AND (TRIM(phone)=? OR TRIM(name)=?)", (tbl, str(phone or "").strip(), str(name or "").strip()))
+        self.conn.commit()
+
+    def _get_deleted_set(self):
+        self._ensure_deleted_table()
+        try:
+            ep = f"{self._firebase_url()}/deleted_records.json"
+            with urllib.request.urlopen(ep, timeout=5) as resp:
+                raw = json.loads(resp.read().decode("utf-8") or "[]")
+            if isinstance(raw, list):
+                cur = self.conn.cursor()
+                for item in raw:
+                    if isinstance(item, dict):
+                        t_i = str(item.get("tbl") or "").strip()
+                        n_i = str(item.get("name") or "").strip()
+                        p_i = str(item.get("phone") or "").strip()
+                        if t_i and (n_i or p_i):
+                            cur.execute("SELECT id FROM deleted_records WHERE tbl=? AND TRIM(name)=? AND TRIM(phone)=?", (t_i, n_i, p_i))
+                            if not cur.fetchone():
+                                cur.execute("INSERT INTO deleted_records (tbl, name, phone) VALUES (?, ?, ?)", (t_i, n_i, p_i))
+                self.conn.commit()
+        except Exception:
+            pass
+        cur = self.conn.cursor()
+        cur.execute("SELECT tbl, TRIM(name), TRIM(phone) FROM deleted_records")
+        return {(r[0], r[1], r[2]) for r in cur.fetchall()}
+
+    def force_overwrite_cloud_records(self, table="members"):
+        tbl = "admins" if table == "admins" else "members"
+        ok, msg = self.push_records_to_cloud(tbl)
+        if ok:
+            return True, "تم إجبار السحابة على مطابقة الجدول الحالي وحذف القيود الملغاة نهائياً ✔️"
+        return False, msg
+
+
     def force_delete_record(self, table: str, rec_id: int):
         tbl = "admins" if table == "admins" else "members"
         cur = self.conn.cursor()
@@ -278,9 +341,10 @@ class DatabaseManager:
         row = cur.fetchone()
         if tbl == "admins" and row and self.is_developer(row[0], row[1]):
             return False, "لا يمكن حذف حساب المطور الرئيسي للنظام 🛡️"
+        if row:
+            self._mark_record_deleted(tbl, row[0], row[1])
         cur.execute(f"DELETE FROM {tbl} WHERE id = ?", (rec_id,))
         self.conn.commit()
-        # مزامنة الرفع الإجباري لمسح السجل من Firebase نهائياً
         self.push_records_to_cloud(tbl)
         return True, "تم الحذف النهائي من الجهاز والسحابة ✔️"
 
@@ -309,6 +373,7 @@ class DatabaseManager:
 
     def pull_records_from_cloud(self, table=None):
         tables_to_pull = [table] if table in ("members", "admins") else ["members", "admins"]
+        deleted_block = self._get_deleted_set()
         total_pulled = 0
         cur = self.conn.cursor()
         for tbl in tables_to_pull:
@@ -326,7 +391,7 @@ class DatabaseManager:
                     p = str(item.get("phone") or "").strip()
                     addr = str(item.get("address") or "").strip()
                     fb = str(item.get("facebook") or "").strip()
-                    if not n:
+                    if not n or (tbl, n, p) in deleted_block:
                         continue
                     cur.execute(f"SELECT id FROM {tbl} WHERE TRIM(name)=? AND TRIM(phone)=?", (n, p))
                     if not cur.fetchone():

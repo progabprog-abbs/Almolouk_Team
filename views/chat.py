@@ -148,7 +148,7 @@ def ChatView(db, user, page):
             f"&config.disableDeepLinking=true"
             f"&config.startWithAudioMuted=false"
             f"&config.startWithVideoMuted={vid_muted}"
-            f"&userInfo.displayName={safe_name}"
+            f"&config.enableClosePage=true&interfaceConfig.SHOW_PROMOTIONAL_CLOSE_PAGE=false&userInfo.displayName={safe_name}"
         )
 
     def _get_all_call_targets():

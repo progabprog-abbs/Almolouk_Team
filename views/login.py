@@ -251,7 +251,11 @@ def LoginView(page: ft.Page, db):
 
         if entered_name in ("مدير", "admin") and entered_phone in ("123", "1234"):
             page.session.set("user", entered_name)
+            page.session.set("phone", entered_phone)
             page.session.set("role", "admin")
+            db.set_setting("saved_session_user", entered_name)
+            db.set_setting("saved_session_phone", entered_phone)
+            db.set_setting("saved_session_role", "admin")
             page.go("/dashboard")
             return
 
@@ -266,13 +270,21 @@ def LoginView(page: ft.Page, db):
 
         if found_admin:
             page.session.set("user", found_admin)
+            page.session.set("phone", entered_phone)
             page.session.set("role", "admin")
+            db.set_setting("saved_session_user", found_admin)
+            db.set_setting("saved_session_phone", entered_phone)
+            db.set_setting("saved_session_role", "admin")
             page.go("/dashboard")
             return
 
         if found_member:
             page.session.set("user", found_member)
+            page.session.set("phone", entered_phone)
             page.session.set("role", "member")
+            db.set_setting("saved_session_user", found_member)
+            db.set_setting("saved_session_phone", entered_phone)
+            db.set_setting("saved_session_role", "member")
             page.go("/dashboard")
             return
 
