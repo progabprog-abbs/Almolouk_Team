@@ -184,6 +184,8 @@ class AndroidSystemNotifier:
                                         notif_id=int(latest[0]) + 1000,
                                         accent_color=ft.Colors.AMBER_900,
                                     )
+                                    self.db.set_setting("pending_nav_target", "notif")#
+                                    )
 
                     # ب) فحص رسائل الدردشة والمكالمات الفردية والجماعية والصور
                     added_chat = self.db.pull_chat_from_cloud()

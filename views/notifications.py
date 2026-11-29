@@ -7,6 +7,9 @@ import flet as ft
 def NotificationsView(db, role, page):
     notif_list = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO, expand=True)
     current_user = (page.session.get("user") or db.get_setting("last_logged_user") or "").strip()
+    current_phone = (page.session.get("phone") or "").strip()
+    is_dev = db.is_developer(current_user, current_phone) if hasattr(db, "is_developer") else False
+    can_manage = (role == "admin") or is_dev
 
     sound_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "notify.wav")
     if not os.path.exists(sound_path):
@@ -40,6 +43,22 @@ def NotificationsView(db, role, page):
         except Exception:
             pass
 
+    def close_dlg(d):
+        try:
+            d.open = False
+            page.update()
+        except Exception:
+            pass
+
+    def open_dlg(d):
+        try:
+            d.open = True
+            if d not in page.overlay:
+                page.overlay.append(d)
+            page.update()
+        except Exception:
+            pass
+
     type_dropdown = ft.Dropdown(
         label="نوع الإشعار",
         value="تدريب",
@@ -66,9 +85,6 @@ def NotificationsView(db, role, page):
         expand=True,
     )
 
-    # ==========================================================
-    # منظومة توجيه الإشعارات: للكل أو لأعضاء محددين بقائمة اختيار
-    # ==========================================================
     member_checks = {}
     members_checklist_col = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=95)
     selected_summary_txt = ft.Text("المستلمون: جميع أعضاء الفريق 📢", size=12, weight="bold", color=ft.Colors.GREEN_300)
@@ -185,19 +201,19 @@ def NotificationsView(db, role, page):
 
     def parse_content(stored_text):
         txt = str(stored_text or "")
-        dur_info = "المدة: دائم"
+        dur_info = "دائم"
         is_exp = False
         if txt.startswith("[DUR:") and "]\n" in txt:
             header, txt = txt.split("]\n", 1)
             parts = header.replace("[DUR:", "").split("|")
             dur_label = parts[0] if len(parts) > 0 else "دائم"
             exp_str = parts[1] if len(parts) > 1 else "PERMANENT"
-            dur_info = f"المدة: {dur_label}"
+            dur_info = dur_label
             if exp_str != "PERMANENT":
                 try:
                     if datetime.now() > datetime.strptime(exp_str, "%Y-%m-%d %H:%M"):
                         is_exp = True
-                    dur_info = f"المدة: {dur_label} (ينتهي: {exp_str})"
+                    dur_info = f"ينتهي: {exp_str}"
                 except Exception:
                     pass
 
@@ -221,45 +237,89 @@ def NotificationsView(db, role, page):
     def delete_notif_action(nid):
         db.delete_notification(nid)
         load_notifications()
-        notify("تم حذف الإشعار 🗑️", ft.Colors.GREY_800)
+        notify("تم حذف الإشعار نهائياً من الجهاز والسحابة 🗑️", ft.Colors.GREY_800)
+
+    def open_notif_cleanup_dialog(e):
+        if not can_manage:
+            return
+
+        def clean_expired_only(ev):
+            close_dlg(c_dlg)
+            removed = db.cleanup_expired_notifications() if hasattr(db, "cleanup_expired_notifications") else 0
+            load_notifications()
+            notify(f"تم تنظيف ({removed}) إشعار منتهي الصلاحية من السحابة 🧹", ft.Colors.GREEN_700)
+
+        def wipe_all_notifs(ev):
+            close_dlg(c_dlg)
+            if hasattr(db, "clear_all_cloud_notifications") and db.clear_all_cloud_notifications():
+                load_notifications()
+                notify("تم تصفير سحابة الإشعارات بالكامل لتسريع التطبيق ⚡", ft.Colors.GREEN_700)
+
+        c_dlg = ft.AlertDialog(
+            modal=True,
+            bgcolor="#1F2C34",
+            title=ft.Text("🧹 تنظيف وتخفيف سحابة الإشعارات", size=15, weight="bold", color=ft.Colors.AMBER),
+            content=ft.Container(
+                width=285,
+                content=ft.Column(
+                    [
+                        ft.Text("احذف الإشعارات المنتهية الصلاحية أو صفّر السحابة بالكامل لتسريع وصول التنبيهات:", size=12, color=ft.Colors.GREY_300),
+                        ft.Button(
+                            content=ft.Text("🧹 حذف الإشعارات المنتهية الصلاحية فقط", size=12, weight="bold"),
+                            bgcolor=ft.Colors.TEAL_700,
+                            color=ft.Colors.WHITE,
+                            on_click=clean_expired_only,
+                        ),
+                        ft.Button(
+                            content=ft.Text("⚡ تفريغ جميع الإشعارات من السحابة الآن", size=12, weight="bold"),
+                            bgcolor=ft.Colors.RED_800,
+                            color=ft.Colors.WHITE,
+                            on_click=wipe_all_notifs,
+                        ),
+                    ],
+                    tight=True,
+                    spacing=10,
+                ),
+            ),
+            actions=[ft.TextButton(content=ft.Text("إغلاق ✖️"), on_click=lambda ev: close_dlg(c_dlg))],
+        )
+        open_dlg(c_dlg)
 
     def build_card(nid, title, body, ntype, sender, created_at, is_cloud=False):
         clean_text, dur_info, is_expired, targets = parse_content(body)
-        if is_expired and role != "admin":
+        if is_expired and not can_manage:
             return None
-        # إذا كان الإشعار مخصصاً لأعضاء محددين: لا يراه إلا المدير أو العضو الموجود اسمه في القائمة
-        if targets and role != "admin" and current_user not in targets:
+        if targets and not can_manage and current_user not in targets:
             return None
 
         header_row = [
             ft.Container(
-                content=ft.Text(ntype or "عام", size=12, weight="bold", color=ft.Colors.WHITE),
+                content=ft.Text(ntype or "عام", size=11, weight="bold", color=ft.Colors.WHITE),
                 bgcolor=get_badge_color(ntype),
-                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                padding=ft.Padding.symmetric(horizontal=8, vertical=3),
                 border_radius=8,
             ),
             ft.Container(
                 content=ft.Text(
                     "منتهي ⛔" if is_expired else f"⏳ {dur_info}",
-                    size=11,
+                    size=10,
                     weight="bold",
                     color=ft.Colors.RED_200 if is_expired else ft.Colors.AMBER_200,
                 ),
                 bgcolor=ft.Colors.RED_900 if is_expired else ft.Colors.BLUE_GREY_900,
-                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                padding=ft.Padding.symmetric(horizontal=6, vertical=3),
                 border_radius=6,
             ),
             ft.Container(expand=True),
-            ft.Text(str(created_at or ""), size=11, color=ft.Colors.GREY_500),
         ]
 
-        if role == "admin" and not is_cloud and nid is not None:
+        if can_manage and not is_cloud and nid is not None:
             header_row.append(
                 ft.IconButton(
                     icon=ft.Icons.DELETE_OUTLINE,
                     icon_color=ft.Colors.RED_400,
                     icon_size=18,
-                    tooltip="حذف الإشعار",
+                    tooltip="حذف نهائي",
                     on_click=lambda e, x=nid: delete_notif_action(x),
                 )
             )
@@ -272,16 +332,22 @@ def NotificationsView(db, role, page):
 
         return ft.Card(
             content=ft.Container(
-                padding=14,
+                padding=12,
                 content=ft.Column(
                     [
                         ft.Row(header_row, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         audience_badge,
                         ft.Divider(height=1, color=ft.Colors.GREY_800),
-                        ft.Text(clean_text, size=15, weight="w500"),
-                        ft.Text(f"المرسل: {sender}", size=11, color=ft.Colors.GREY_400),
+                        ft.Text(clean_text, size=14.5, weight="w500", selectable=True),
+                        ft.Row(
+                            [
+                                ft.Text(f"المرسل: {sender}", size=10.5, color=ft.Colors.GREY_400),
+                                ft.Text(str(created_at or ""), size=10.5, color=ft.Colors.GREY_500),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
                     ],
-                    spacing=6,
+                    spacing=5,
                 ),
             )
         )
@@ -319,7 +385,9 @@ def NotificationsView(db, role, page):
         load_notifications()
 
         def worker():
-            if role == "admin":
+            if hasattr(db, "cleanup_expired_notifications"):
+                db.cleanup_expired_notifications()
+            if can_manage:
                 db.pull_records_from_cloud()
                 _refresh_member_checkboxes()
             added = db.pull_notifications_from_cloud()
@@ -364,17 +432,26 @@ def NotificationsView(db, role, page):
         expand=True,
     )
 
+    header_btns = [
+        ft.IconButton(icon=ft.Icons.SYNC, icon_color=ft.Colors.AMBER, tooltip="تحديث الإشعارات", on_click=sync_from_cloud),
+    ]
+    if can_manage:
+        header_btns.insert(
+            0,
+            ft.IconButton(icon=ft.Icons.AUTO_DELETE, icon_color=ft.Colors.RED_300, tooltip="تنظيف وتخفيف السحابة 🧹", on_click=open_notif_cleanup_dialog),
+        )
+
     top_controls = [
         ft.Row(
             [
-                ft.Text("إشعارات وتوجيهات الفريق 📢", size=19, weight="bold", color=ft.Colors.AMBER),
-                ft.IconButton(icon=ft.Icons.SYNC, icon_color=ft.Colors.AMBER, tooltip="تحديث الإشعارات", on_click=sync_from_cloud),
+                ft.Text("إشعارات وتوجيهات الفريق 📢", size=17.5, weight="bold", color=ft.Colors.AMBER),
+                ft.Row(header_btns, spacing=0),
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
     ]
 
-    if role == "admin":
+    if can_manage:
         _refresh_member_checkboxes()
         top_controls.append(
             ft.Card(

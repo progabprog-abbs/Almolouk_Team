@@ -346,8 +346,8 @@ def ChatView(db, user, page):
         )
         open_dialog_safe(clean_dlg)
 
-    def delete_single_message(msg_id, cloud_id):
-        if not is_admin:
+    def delete_single_message(msg_id, cloud_id, msg_sender=''):
+        if not is_admin and msg_sender != user:
             return
         if hasattr(db, "delete_chat_message"):
             db.delete_chat_message(msg_id, cloud_id)
@@ -460,6 +460,27 @@ def ChatView(db, user, page):
                     _process_picked_items(picked2, is_doc=True)
             except Exception as ex:
                 notify(f"تعذر فتح الملفات: {ex}", ft.Colors.RED_700)
+
+    def save_image_to_device(b64_data):
+        try:
+            raw = base64.b64decode(b64_data)
+            img_name = f"Almolouk_Img_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+            out_p = os.path.join(files_dir, img_name)
+            with open(out_p, "wb") as fp:
+                fp.write(raw)
+            notify(f"تم حفظ الصورة على الجهاز: {out_p} 💾✅", ft.Colors.GREEN_700)
+        except Exception as ex:
+            notify(f"تعذر حفظ الصورة: {ex}", ft.Colors.RED_700)
+
+    def copy_text_to_clipboard(txt):
+        try:
+            if hasattr(page, "set_clipboard"):
+                res = page.set_clipboard(txt)
+                if inspect.isawaitable(res):
+                    page.run_task(lambda c=res: c)
+            notify("تم نسخ النص إلى الحافظة 📋✅", ft.Colors.TEAL_700)
+        except Exception:
+            notify("تم تحديد النص للنسخ 📋", ft.Colors.TEAL_700)
 
     def open_full_image(b64_data):
         img_dlg = ft.AlertDialog(
@@ -599,7 +620,16 @@ def ChatView(db, user, page):
                     content=ft.Column(
                         [
                             ft.Image(src=b64_img, width=210, height=185, fit=ft.BoxFit.COVER, border_radius=10),
-                            ft.Text("اضغط لعرض الصورة كاملة 🔍", size=10, color="#E9EDEF"),
+                            ft.Row(
+                            [
+                                ft.Text("اضغط للتكبير 🔍", size=10, color="#E9EDEF"),
+                                ft.TextButton(
+                                    content=ft.Text("حفظ 💾", size=10.5, weight="bold", color=ft.Colors.AMBER_300),
+                                    on_click=lambda e, img_d=b64_img: save_image_to_device(img_d),
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        ),
                         ],
                         spacing=3,
                         tight=True,
@@ -632,19 +662,34 @@ def ChatView(db, user, page):
                     tight=True,
                 )
             else:
-                body_control = ft.Text(content, size=14.5, selectable=True, color="#E9EDEF")
+                body_control = ft.Column(
+                    [
+                        ft.Text(content, size=14.5, selectable=True, color="#E9EDEF"),
+                        ft.Row(
+                            [
+                                ft.TextButton(
+                                    content=ft.Text("نسخ 📋", size=10, color="#8696A0"),
+                                    on_click=lambda e, t=content: copy_text_to_clipboard(t),
+                                )
+                            ],
+                            alignment=ft.MainAxisAlignment.END,
+                        ),
+                    ],
+                    spacing=0,
+                    tight=True,
+                )
 
             top_meta = [
                 ft.Text("أنت" if is_me else sender, size=11, weight="bold", color="#53BDEB" if not is_me else ft.Colors.AMBER_200),
             ]
-            if is_admin:
+            if is_admin or is_me:
                 top_meta.append(
                     ft.IconButton(
                         icon=ft.Icons.DELETE_OUTLINE,
                         icon_color=ft.Colors.RED_300,
                         icon_size=16,
-                        tooltip="حذف نهائي",
-                        on_click=lambda e, mid=msg_id, cid=cloud_id: delete_single_message(mid, cid),
+                        tooltip="حذف / تراجع عن الإرسال",
+                        on_click=lambda e, mid=msg_id, cid=cloud_id, snd=sender: delete_single_message(mid, cid, snd),
                     )
                 )
 

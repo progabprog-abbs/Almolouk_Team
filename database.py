@@ -271,6 +271,20 @@ class DatabaseManager:
         self.conn.commit()
         return True, "تم حذف السجل 🗑️"
 
+    def force_delete_record(self, table: str, rec_id: int):
+        tbl = "admins" if table == "admins" else "members"
+        cur = self.conn.cursor()
+        cur.execute(f"SELECT name, phone FROM {tbl} WHERE id = ?", (rec_id,))
+        row = cur.fetchone()
+        if tbl == "admins" and row and self.is_developer(row[0], row[1]):
+            return False, "لا يمكن حذف حساب المطور الرئيسي للنظام 🛡️"
+        cur.execute(f"DELETE FROM {tbl} WHERE id = ?", (rec_id,))
+        self.conn.commit()
+        # مزامنة الرفع الإجباري لمسح السجل من Firebase نهائياً
+        self.push_records_to_cloud(tbl)
+        return True, "تم الحذف النهائي من الجهاز والسحابة ✔️"
+
+
     def push_records_to_cloud(self, table="members"):
         tbl = "admins" if table == "admins" else "members"
         endpoint = f"{self._firebase_url()}/{tbl}.json"
@@ -359,8 +373,50 @@ class DatabaseManager:
 
     def delete_notification(self, notif_id: int):
         cur = self.conn.cursor()
+        cur.execute("SELECT cloud_id FROM notifications WHERE id = ?", (notif_id,))
+        row = cur.fetchone()
+        cid = str(row[0]).strip() if (row and row[0]) else ""
         cur.execute("DELETE FROM notifications WHERE id = ?", (notif_id,))
         self.conn.commit()
+        if cid:
+            try:
+                endpoint = f"{self._firebase_url()}/notifications/{cid}.json"
+                req = urllib.request.Request(endpoint, method="DELETE")
+                urllib.request.urlopen(req, timeout=6)
+            except Exception:
+                pass
+
+    def cleanup_expired_notifications(self):
+        rows = self.get_notifications()
+        removed = 0
+        for r in rows:
+            nid, body = r[0], str(r[2] or "")
+            if body.startswith("[DUR:") and "]
+" in body:
+                hdr = body.split("]
+", 1)[0].replace("[DUR:", "")
+                parts = hdr.split("|")
+                exp_str = parts[1].strip() if len(parts) > 1 else "PERMANENT"
+                if exp_str != "PERMANENT":
+                    try:
+                        if datetime.now() > datetime.strptime(exp_str, "%Y-%m-%d %H:%M"):
+                            self.delete_notification(nid)
+                            removed += 1
+                    except Exception:
+                        pass
+        return removed
+
+    def clear_all_cloud_notifications(self):
+        try:
+            endpoint = f"{self._firebase_url()}/notifications.json"
+            req = urllib.request.Request(endpoint, data=b"{}", headers={"Content-Type": "application/json"}, method="PUT")
+            urllib.request.urlopen(req, timeout=6)
+            cur = self.conn.cursor()
+            cur.execute("DELETE FROM notifications")
+            self.conn.commit()
+            return True
+        except Exception:
+            return False
 
     def push_notification_to_cloud(self, notif_type, content, sender="الإدارة"):
         try:
