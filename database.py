@@ -391,10 +391,8 @@ class DatabaseManager:
         removed = 0
         for r in rows:
             nid, body = r[0], str(r[2] or "")
-            if body.startswith("[DUR:") and "]
-" in body:
-                hdr = body.split("]
-", 1)[0].replace("[DUR:", "")
+            if body.startswith("[DUR:") and "]\n" in body:
+                hdr = body.split("]\n", 1)[0].replace("[DUR:", "")
                 parts = hdr.split("|")
                 exp_str = parts[1].strip() if len(parts) > 1 else "PERMANENT"
                 if exp_str != "PERMANENT":
