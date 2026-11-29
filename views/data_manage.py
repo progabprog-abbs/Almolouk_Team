@@ -138,7 +138,7 @@ def DataManageView(db, page):
         if not state["selected_id"]:
             notify("حدد سجلاً من الجدول أولاً للحذف ⚠️", ft.Colors.ORANGE_800)
             return
-        ok, msg = db.delete_record(state["table"], state["selected_id"])
+        ok, msg = db.force_delete_record(state["table"], state["selected_id"])
         clear_fields()
         notify(msg, ft.Colors.RED_700)
 
