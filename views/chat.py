@@ -169,6 +169,12 @@ def ChatView(db, user, page):
             pass
         return targets
 
+    def _norm_ar_name(s):
+        t = " ".join(str(s or "").strip().lower().split())
+        for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي")):
+            t = t.replace(a, b)
+        return t
+
     def _start_group_call(is_video):
         mode_code = "video" if is_video else "audio"
         room_slug = f"Almolouk2003Grp{datetime.now().strftime('%Y%m%d%H%M%S')}"
@@ -176,12 +182,16 @@ def ChatView(db, user, page):
         payload = f"[GRP_CALL|{mode_code}|{c_url}]"
         db.add_chat_message(sender=user, msg_type="text", content=payload)
         render_local_messages()
-        def _push_both():
+        notify("جاري إرسال رنين المكالمة الجماعية للفريق... 🔔", ft.Colors.GREEN_700)
+
+        async def _send_then_open_grp():
+            import asyncio
             if hasattr(db, "push_live_call_signal"):
-                db.push_live_call_signal(caller=user, target="ALL", mode=mode_code, call_url=c_url, is_group=True)
-            db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
-        threading.Thread(target=_push_both, daemon=True).start()
-        open_direct_call_browser(c_url)
+                await asyncio.to_thread(db.push_live_call_signal, user, "ALL", mode_code, c_url, True)
+            threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
+            open_direct_call_browser(c_url)
+
+        page.run_task(_send_then_open_grp)
 
     def _start_private_call(target_raw, is_video):
         target_name = target_raw.replace("🛡️ ", "").strip()
@@ -194,12 +204,16 @@ def ChatView(db, user, page):
         payload = f"[PRIV_CALL|{target_name}|{mode_code}|{c_url}]"
         db.add_chat_message(sender=user, msg_type="text", content=payload)
         render_local_messages()
-        def _push_both():
+        notify(f"جاري الاتصال بـ {target_name} وإرسال الرنين... 🔔", ft.Colors.GREEN_700)
+
+        async def _send_then_open_prv():
+            import asyncio
             if hasattr(db, "push_live_call_signal"):
-                db.push_live_call_signal(caller=user, target=target_name, mode=mode_code, call_url=c_url, is_group=False)
-            db.push_chat_to_cloud(sender=user, msg_type="text", content=payload)
-        threading.Thread(target=_push_both, daemon=True).start()
-        open_direct_call_browser(c_url)
+                await asyncio.to_thread(db.push_live_call_signal, user, target_name, mode_code, c_url, False)
+            threading.Thread(target=lambda: db.push_chat_to_cloud(sender=user, msg_type="text", content=payload), daemon=True).start()
+            open_direct_call_browser(c_url)
+
+        page.run_task(_send_then_open_prv)
 
     def open_call_center_dialog(e):
         threading.Thread(target=db.pull_records_from_cloud, daemon=True).start()
@@ -583,7 +597,7 @@ def ChatView(db, user, page):
                     _, target_name, c_mode, c_url = parts
                     target_name = target_name.strip()
                     c_url = c_url.rstrip("]")
-                    if user not in (sender, target_name) and not is_admin:
+                    if _norm_ar_name(user) not in (_norm_ar_name(sender), _norm_ar_name(target_name)) and not is_admin:
                         return None
                     is_vid = (c_mode == "video")
                     mode_label = "مكالمة فيديو خاصة 📹" if is_vid else "مكالمة صوتية خاصة 🎙️"

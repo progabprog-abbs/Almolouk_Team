@@ -32,6 +32,12 @@ class AndroidSystemNotifier:
         self._notifier = self._init_plugin()
         self._url_launcher = self._init_launcher()
 
+    def _norm_ar(self, s: str) -> str:
+        t = " ".join(str(s or "").strip().lower().split())
+        for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي")):
+            t = t.replace(a, b)
+        return t
+
     def _init_launcher(self):
         if hasattr(ft, "UrlLauncher"):
             try:
@@ -277,7 +283,25 @@ class AndroidSystemNotifier:
                 if inspect.isawaitable(res):
                     await res
             except Exception:
-                pass
+                try:
+                    fb_opts = fn_mod.NotificationOptions(
+                        android=fn_mod.AndroidOptions(
+                            channel="almolouk_alerts_max_v3",
+                            priority=getattr(fn_mod.AndroidPriority, "MAX", None),
+                            visibility=getattr(fn_mod.AndroidVisibility, "PUBLIC", None),
+                        )
+                    )
+                    res_fb = self._notifier.show(
+                        id=notif_id,
+                        title=f"⚽ فريق الملوك: {title}",
+                        body=clean_body,
+                        payload=payload,
+                        options=fb_opts,
+                    )
+                    if inspect.isawaitable(res_fb):
+                        await res_fb
+                except Exception:
+                    pass
 
         # 2. تشغيل نغمة التنبيه المسموعة
         if not is_call:
@@ -415,19 +439,19 @@ class AndroidSystemNotifier:
                     or ""
                 ).strip()
 
-                # 1. فحص قناة المكالمات الفورية (live_calls)
+                # 1. فحص قناة المكالمات الفورية (live_calls) بالمعرف الفريد للمكالمة دون التأثر بفرق ساعة الهاتف
                 if hasattr(self.db, "pull_live_call_signal"):
                     sig = await asyncio.to_thread(self.db.pull_live_call_signal)
                     if sig:
-                        ts = float(sig.get("ts") or 0)
                         caller = str(sig.get("caller") or "").strip()
                         target = str(sig.get("target") or "").strip()
                         c_url = str(sig.get("url") or "").strip()
                         is_vid = (sig.get("mode") == "video")
                         is_grp = bool(sig.get("is_group", False))
-                        if (time.time() - ts) < 45 and caller and caller != cur_user and ts > self._last_call_ts:
-                            if is_grp or target == cur_user:
-                                self._last_call_ts = ts
+                        last_handled_url = (self.db.get_setting("last_handled_call_url") or "").strip()
+                        if c_url and c_url != last_handled_url and caller and self._norm_ar(caller) != self._norm_ar(cur_user):
+                            if is_grp or self._norm_ar(target) == self._norm_ar(cur_user):
+                                self.db.set_setting("last_handled_call_url", c_url)
                                 await self.show_whatsapp_call_screen_async(caller, is_vid, c_url, is_group=is_grp)
 
                 # 2. فحص الإشعارات الإدارية
@@ -475,8 +499,23 @@ class AndroidSystemNotifier:
                                 msg_type = last.get("msg_type") or "text"
                                 self.db.set_setting("pending_nav_target", "chat")
 
-                                if raw_content.startswith("[PRIV_CALL|") or raw_content.startswith("[GRP_CALL|"):
-                                    pass
+                                if raw_content.startswith("[PRIV_CALL|"):
+                                    parts = raw_content.split("|", 3)
+                                    if len(parts) == 4:
+                                        _, t_nm, c_md, c_u = parts
+                                        c_u = c_u.rstrip("]")
+                                        last_h = (self.db.get_setting("last_handled_call_url") or "").strip()
+                                        if c_u and c_u != last_h and self._norm_ar(t_nm) == self._norm_ar(cur_user):
+                                            self.db.set_setting("last_handled_call_url", c_u)
+                                            await self.show_whatsapp_call_screen_async(sender, c_md == "video", c_u, is_group=False)
+                                elif raw_content.startswith("[GRP_CALL|"):
+                                    parts = raw_content.split("|", 2)
+                                    c_md = parts[1] if len(parts) >= 2 else "video"
+                                    c_u = (parts[2] if len(parts) == 3 else "").rstrip("]")
+                                    last_h = (self.db.get_setting("last_handled_call_url") or "").strip()
+                                    if c_u and c_u != last_h:
+                                        self.db.set_setting("last_handled_call_url", c_u)
+                                        await self.show_whatsapp_call_screen_async(sender, c_md == "video", c_u, is_group=True)
                                 elif raw_content.startswith("[IMG_B64]") or msg_type == "image":
                                     await self.show_system_notification_async(
                                         title=f"📷 صورة جديدة من {sender}",
